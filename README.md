@@ -12,8 +12,7 @@ app runs on all three**. Users can read and write from any node, and the app:
 We wrote the replication and recovery logic ourselves (in `src/ddb/`). MySQL's built-in replication
 is **not** used; the rubric penalises it.
 
-> **Status:** steps 1 (node status page), 2 (reads) and 3 (writes) are built but not deployed yet. See
-> [Running it](#running-it) and the [build plan](#build-plan).
+> **Status:** steps 1 (node status page), 2 (reads), 3 (writes), and 4 (concurrency simulation) are built. Steps 5 (recovery) and 6 (test scripts) are still pending. See [Running it](#running-it) and the [build plan](#build-plan).
 
 ---
 
@@ -148,7 +147,7 @@ We build in this order. **After each step, the app is deployed on all three VMs.
 | 1 | **Node status page** | Connects to all 3 databases and shows which nodes are up or down, and which copy of each store is primary. Kill / Restore buttons stop and start a node's MySQL. Deployed to all 3 VMs first to prove the setup works. Reused in the recovery demo. | Setup works | Built, not deployed |
 | 2 | **Reads** | List and search payments. Reads from the local node, and falls back to another node when one is down. | Data stays available | Built, not deployed |
 | 3 | **Writes** | Insert, update and delete, routed by `store_id` to the home node plus Node 1, using the lock order above. Isolation level becomes a setting. Adds a consistency check. | Copies stay in sync | Built, not deployed |
-| 4 | **Concurrency demo page** | Fires transactions from 2+ nodes at the same time, with `DO SLEEP` delays like in the hands-on. | Concurrency cases 1–3 | To do |
+| 4 | **Concurrency Simulation page** | Interactive page to run concurrency tests (Read-Read, Write-Read, Write-Write) under all 4 isolation levels. Executes actual concurrent transactions with configurable hold duration. Shows transaction states, observed values, timing, and consistency verification. | Concurrency cases 1–3 | Built |
 | 5 | **Recovery** | Writes that can't reach a node go to the `replication_log`. A background job replays them in order when the node is back. | Recovery cases 1–4 | To do |
 | 6 | **Test scripts** | Python threads hitting the 3 app URLs, like the hands-on scripts. Each case runs 3+ times, and the logs are saved. | Evidence for the report | To do |
 

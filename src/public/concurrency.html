@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Concurrency Simulation · MCO2 DDB</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@350..600&display=swap">
+  <link rel="stylesheet" href="/css/app.css">
+</head>
+<body>
+  <header class="nav">
+    <a class="brand" href="/">MCO2 <span>DDB</span></a>
+    <nav class="nav-links" aria-label="Pages">
+      <a class="nav-link" href="/status.html">Status</a>
+      <a class="nav-link" href="/payments.html">Payments</a>
+      <a class="nav-link is-active" href="/concurrency.html" aria-current="page">Concurrency</a>
+    </nav>
+    <span class="app-pill" id="app-node" title="The VM whose app served this page">Connecting…</span>
+  </header>
+
+  <main class="page">
+    <section class="toolbar">
+      <h1>Concurrency Simulation</h1>
+    </section>
+
+    <div class="banner" id="banner" role="alert" hidden></div>
+
+    <!-- Configuration Panel -->
+    <section class="config-panel">
+      <h2>Simulation Configuration</h2>
+      <form id="config-form" class="config-grid" novalidate>
+        <div class="field">
+          <label for="concurrency-case">Concurrency Case</label>
+          <select class="input" id="concurrency-case" name="case" required>
+            <option value="">-- Select --</option>
+            <option value="READ-READ">Read-Read</option>
+            <option value="WRITE-READ">Write-Read</option>
+            <option value="WRITE-WRITE">Write-Write</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="isolation-level">Isolation Level</label>
+          <select class="input" id="isolation-level" name="isolation" required>
+            <option value="">-- Select --</option>
+            <option value="READ UNCOMMITTED">READ UNCOMMITTED</option>
+            <option value="READ COMMITTED">READ COMMITTED</option>
+            <option value="REPEATABLE READ">REPEATABLE READ</option>
+            <option value="SERIALIZABLE">SERIALIZABLE</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="target-store">Target Store</label>
+          <select class="input" id="target-store" name="store" required>
+            <option value="">-- Select --</option>
+            <option value="1">Store 1</option>
+            <option value="2">Store 2</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="payment-id">Test Payment ID</label>
+          <input class="input" id="payment-id" name="paymentId" inputmode="numeric" placeholder="e.g. 1" readonly>
+        </div>
+
+        <div class="field">
+          <label for="write-operation">Write Operation</label>
+          <select class="input" id="write-operation" name="operation" disabled>
+            <option value="">-- Auto-configured --</option>
+            <option value="UPDATE">UPDATE</option>
+            <option value="DELETE">DELETE</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="participating-nodes">Participating Nodes</label>
+          <div class="checkbox-group">
+            <label><input type="checkbox" name="nodes" value="1" checked> Node 1 (Central)</label>
+            <label><input type="checkbox" name="nodes" value="2"> Node 2 (Store 1)</label>
+            <label><input type="checkbox" name="nodes" value="3"> Node 3 (Store 2)</label>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="transaction-hold">Transaction Hold Duration (seconds)</label>
+          <input class="input" id="transaction-hold" name="holdDuration" type="number" min="1" max="60" value="5">
+        </div>
+
+        <div class="config-actions">
+          <button class="btn-primary" id="run-simulation" type="button">Run Simulation</button>
+          <button class="btn-secondary" id="reset-data" type="button">Reset Test Data</button>
+        </div>
+      </form>
+    </section>
+
+    <!-- Node Cards -->
+    <section class="node-cards" id="node-cards" hidden>
+      <div class="node-card" id="node-1-card">
+        <h3>Node 1 (Central)</h3>
+        <div class="card-content">
+          <div class="card-row">
+            <span class="label">Database Availability:</span>
+            <span class="value" id="n1-availability">--</span>
+          </div>
+          <div class="card-row">
+            <span class="label">Participating Transaction:</span>
+            <span class="value" id="n1-transaction">--</span>
+          </div>
+          <div class="card-row">
+            <span class="label">Operation:</span>
+            <span class="value" id="n1-operation">--</span>
+          </div>
+          <div class="card-row">
+            <span class="label">Isolation Level:</span>
+            <span class="value" id="n1-isolation">--</span>
+          </div>
+          <div class="card-row">
+            <span class="label">Transaction Status:</span>
+            <span class="value" id="n1-status">--</span>
+          </div>
+          <div class="card-row">
+            <span class="label">Actual Database Accessed:</span>
+            <span class="value" id="n1-accessed">--</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="node-card" id="node-2-card">
+        <h3>Node 2 (Store 1)</h3>
+        <div class="card-content">
+          <div class="card-row">
+            <span class="label">Database Availability:</span>
+            <span class="value" id="n2-availability">--</span>
+          </div>
+          <div class="card-row">
+            <span class="label">Participating Transaction:</span>
+            <span class="value" id="n2-transaction">--</span>
+          </div>
+          <div class="card-row">
+            <span class="label">Operation:</span>
+            <span class="value" id="n2-operation">--</span>
+          </div>
+          <div class="card-row">
+            <span class="label">Isolation Level:</span>
+            <span class="value" id="n2-isolation">--</span>
+          </div>
+          <div class="card-row">
+            <span class="label">Transaction Status:</span>
+            <span class="value" id="n2-status">--</span>
+          </div>
+          <div class="card-row">
+            <span class="label">Actual Database Accessed:</span>
+            <span class="value" id="n2-accessed">--</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="node-card" id="node-3-card">
+        <h3>Node 3 (Store 2)</h3>
+        <div class="card-content">
+          <div class="card-row">
+            <span class="label">Database Availability:</span>
+            <span class="value" id="n3-availability">--</span>
+          </div>
+          <div class="card-row">
+            <span class="label">Participating Transaction:</span>
+            <span class="value" id="n3-transaction">--</span>
+          </div>
+          <div class="card-row">
+            <span class="label">Operation:</span>
+            <span class="value" id="n3-operation">--</span>
+          </div>
+          <div class="card-row">
+            <span class="label">Isolation Level:</span>
+            <span class="value" id="n3-isolation">--</span>
+          </div>
+          <div class="card-row">
+            <span class="label">Transaction Status:</span>
+            <span class="value" id="n3-status">--</span>
+          </div>
+          <div class="card-row">
+            <span class="label">Actual Database Accessed:</span>
+            <span class="value" id="n3-accessed">--</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Results Panel -->
+    <section class="results-panel" id="results-panel" hidden>
+      <h2>Simulation Results</h2>
+      
+      <div class="results-grid">
+        <div class="result-card">
+          <h3>Transaction Summary</h3>
+          <div id="tx-summary" class="tx-summary"></div>
+        </div>
+
+        <div class="result-card">
+          <h3>Observed Values</h3>
+          <div id="observed-values" class="observed-values"></div>
+        </div>
+
+        <div class="result-card">
+          <h3>Execution Timing</h3>
+          <div id="execution-timing" class="execution-timing"></div>
+        </div>
+
+        <div class="result-card">
+          <h3>Database Consistency</h3>
+          <div id="db-consistency" class="db-consistency"></div>
+        </div>
+
+        <div class="result-card">
+          <h3>Replication Status</h3>
+          <div id="replication-status" class="replication-status"></div>
+        </div>
+
+        <div class="result-card">
+          <h3>Verification</h3>
+          <div id="verification-result" class="verification-result"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">STADVDB MCO2 · Three-node distributed database</footer>
+
+  <script type="module" src="/js/concurrency.js"></script>
+</body>
+</html>

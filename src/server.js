@@ -7,6 +7,7 @@ import { startHealthChecks, stopHealthChecks } from './db/health.js';
 import { closeAllPools } from './db/pools.js';
 import adminRoutes from './routes/admin.js';
 import consistencyRoutes from './routes/consistency.js';
+import concurrencyRoutes from './routes/concurrency.js';
 import paymentRoutes from './routes/payments.js';
 import statusRoutes from './routes/status.js';
 
@@ -19,6 +20,7 @@ app.use('/api', statusRoutes);
 app.use('/api', paymentRoutes);
 app.use('/api', adminRoutes);
 app.use('/api', consistencyRoutes);
+app.use('/api', concurrencyRoutes);
 
 app.get('/', (req, res) => res.redirect('/status.html'));
 app.use(express.static(path.join(here, 'public')));
