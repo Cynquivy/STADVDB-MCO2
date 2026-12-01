@@ -72,6 +72,15 @@ export function isAvailable(nodeId) {
   return getStatus(nodeId) === STATUS.UP;
 }
 
+// Writes also use RECOVERING nodes (D18): the catch-up guard (§5.3) checks, row by row, whether
+// the node is still owed an older write to that row, and queues the new write behind it if so.
+// Keeping RECOVERING nodes out of ALL writes would make every new write join the backlog, so a
+// node could never catch up while writes keep coming.
+export function isWritable(nodeId) {
+  const status = getStatus(nodeId);
+  return status === STATUS.UP || status === STATUS.RECOVERING;
+}
+
 // Called when a read or write loses its connection to a node (§5.3): the node is DOWN for this
 // app right away, instead of waiting up to HEALTH_INTERVAL_MS for the next check.
 // The next check that STARTS after this moment decides the node's real status again.

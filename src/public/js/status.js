@@ -13,6 +13,7 @@ const els = {
   roles: document.getElementById('roles'),
   nodes: document.getElementById('nodes'),
   events: document.getElementById('events'),
+  recovery: document.getElementById('recovery'),
 };
 
 const busy = {}; // nodeId → 'stop' | 'start' while a Kill / Restore request runs
@@ -87,6 +88,7 @@ function render(data) {
   setHtml(els.roles, data.roles ? Object.entries(data.roles.stores).map(([s, r]) => storeCard(s, r, data.nodes)).join('') : '');
   setHtml(els.nodes, data.nodes.map((n) => nodeCard(n, data.roles?.nodes[n.id])).join(''));
   renderEvents(data.roles?.events ?? []);
+  renderRecovery(data.recovery);
 }
 
 // The page redraws every second. Redrawing a button between mouse-down and mouse-up would swallow
@@ -234,6 +236,18 @@ function problemsList(node) {
   for (const p of node.db?.problems ?? []) items.push(p);
   if (items.length === 0) return '';
   return `<ul class="problems">${items.map((i) => `<li>${esc(i)}</li>`).join('')}</ul>`;
+}
+
+// What THIS app's recovery worker replayed from its own node's log (R2, R4). Replays from the
+// other logs show on their own nodes' pages; the "Missed writes" line counts them all.
+function renderRecovery(recovery) {
+  const events = recovery?.events ?? [];
+  els.recovery.hidden = events.length === 0;
+  setHtml(els.recovery, `
+    <h2 class="section-label">Recovery · ${esc(recovery?.log ?? '')}</h2>
+    <ol class="event-list">
+      ${events.slice(0, 6).map((e) => `<li><time>${esc(clock(e.at))}</time>${esc(e.message)}</li>`).join('')}
+    </ol>`);
 }
 
 function renderEvents(events) {

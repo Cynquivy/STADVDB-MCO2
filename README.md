@@ -12,9 +12,9 @@ app runs on all three**. Users can read and write from any node, and the app:
 We wrote the replication and recovery logic ourselves (in `src/ddb/`). MySQL's built-in replication
 is **not** used; the rubric penalises it.
 
-> **Status:** steps 1–4 (status page, reads, writes, concurrency page) are built but not deployed
-> yet. Steps 5 (recovery) and 6 (test scripts) are still to do. See [Running it](#running-it) and
-> the [build plan](#build-plan).
+> **Status:** steps 1–5 (status page, reads, writes, concurrency page, recovery) are built but not
+> deployed yet. Step 6 (test scripts) is still to do. See [Running it](#running-it) and the
+> [build plan](#build-plan).
 
 ---
 
@@ -101,8 +101,22 @@ read has a first choice and a fallback:
   - **UP:** reachable and up to date.
   - **DOWN:** not responding.
   - **RECOVERING:** back online, but still missing some writes.
-- A **background job** in each app watches its own node's log. When a node comes back, the job
-  replays the writes that node missed, **in the exact order they happened**. Then the node turns UP.
+- **While a node is DOWN,** writes still succeed on the other copy, and each missed write waits in
+  that copy's `replication_log` (cases R1 and R3).
+- **When it comes back,** a **background job** in each app replays the missed writes from its own
+  node's log (cases R2 and R4):
+  - **in the exact order they happened**, never skipping one;
+  - each in its own transaction on the returning node.
+
+  When no log owes the node anything any more, it turns **UP** again (and Node 1 becomes primary
+  again). In local tests this took 4–10 s, even with writes running the whole time.
+- **During recovery:**
+  - **Reads** skip the returning node, because it could still return old data.
+  - **Writes** still go to it for every row it has already caught up on. Only writes to rows it is
+    still missing older changes for are queued in the log (the catch-up guard below). This is what
+    lets a busy node finish catching up.
+
+  ([details](docs/decisions.md#d18-recovery-worker-56-step-5))
 - **Catch-up guard:** before writing a row straight to a node, the app checks whether that node
   is still owed an older write to the same row. If it is, the new write waits in the log behind the
   older one instead of jumping ahead. Without this, a node that restarts quickly could get the new
@@ -151,7 +165,7 @@ We build in this order. **After each step, the app is deployed on all three VMs.
 | 2 | **Reads** | List and search payments. Reads from the local node, and falls back to another node when one is down. | Data stays available | Built, not deployed |
 | 3 | **Writes** | Insert, update and delete, routed by `store_id` to the home node plus Node 1, using the lock order above. Isolation level becomes a setting. Adds a consistency check. | Copies stay in sync | Built, not deployed |
 | 4 | **Concurrency page** | Runs C1–C3 under any isolation level: each node's own app starts its transaction at the same time, writes go through the real write path, and `DO SLEEP` holds transactions open like in the hands-on. Shows every step in time order and both copies afterwards. | Concurrency cases 1–3 | Built, not deployed |
-| 5 | **Recovery** | Writes that can't reach a node go to the `replication_log`. A background job replays them in order when the node is back. | Recovery cases 1–4 | To do |
+| 5 | **Recovery** | Writes that can't reach a node go to the `replication_log`. A background job replays them in order when the node is back. | Recovery cases 1–4 | Built, not deployed |
 | 6 | **Test scripts** | Python threads hitting the 3 app URLs, like the hands-on scripts. Each case runs 3+ times, and the logs are saved. | Evidence for the report | To do |
 
 After that: the report, slides and test PDF.
@@ -279,6 +293,7 @@ app*, and the readers should show a dirty read.
 | Missed writes | Writes that other nodes' logs still owe *this* node. If any are missed, the node is RECOVERING. |
 | Log | Only shown when this node's `replication_log` holds writes that another node still needs |
 | Red box | A problem, e.g. wrong ID settings or a missing `replication_log` table |
+| **Recovery** | What this app's background job replayed from its own node's log, e.g. *Node 1's log → Node 3: replayed 60 writes*. Replays from the other logs show on those nodes' pages. |
 | **Role changes** | Each takeover and handback, with the time it happened (this app's view; cleared when the app restarts) |
 
 ### Kill and restore a node
@@ -326,10 +341,38 @@ The **Read from** panel above the results shows where the data came from:
   - *Steps*: every lock, write, log entry and commit, in order, with timings;
   - the row as it is on every copy right now, with a *Copies match* badge.
 
-**Try a write while a node is down** (the demo for step 3): Kill Node 3 on the status page, then add
-a payment for **Store 2**. It succeeds with *Committed on Node 1* and *Still owed to Node 3 · down*.
-When Node 3 is restored, it shows **RECOVERING** (it is owed that write). Replaying the log comes in
-step 5; until then the node stays RECOVERING, and reads and writes keep avoiding it.
+**Try a write while a node is down:** Kill Node 3 on the status page, then add a payment for
+**Store 2**. It succeeds with *Committed on Node 1* and *Still owed to Node 3 · down*. Restore Node 3:
+it shows **RECOVERING** for a moment, the background job replays the write, and it turns **UP**.
+The full demo is below.
+
+### Recovery demo (cases R1–R4)
+Keep three pages open: the **status page** (to watch), the **payments page** or the **concurrency
+page** (to write), and the status page of the node whose log will be replayed.
+
+**R3 and R4: a fragment node fails, then comes back**
+1. On the status page, type the admin token and click **Kill** on Node 3. It turns **DOWN**.
+2. **R3:** make some store-2 writes from any node's payments page, or run **C3** on a store-2
+   payment from the concurrency page. Every write succeeds. The *Last write* panel says
+   *Still owed to Node 3 · down*, and Node 3's card shows *Missed writes: N to replay*.
+3. **R4:** click **Restore** on Node 3. Within a few seconds:
+   - Node 3 turns RECOVERING, then UP;
+   - *Missed writes* drops to *None*;
+   - Node 1's page lists *Node 1's log → Node 3: replayed N writes* under **Recovery**;
+   - the store-2 card says **Copies: Match ✓**.
+
+**R1 and R2: the central node fails, then comes back**
+1. **Kill** Node 1. Both stores show **Failover**: Node 2 and Node 3 become primary.
+2. **R1:** write to both stores from Node 2's and Node 3's pages. Every write succeeds with
+   *Still owed to Node 1 · down*. New payments get IDs from Node 2 (≡ 2 mod 3) or Node 3 (≡ 0 mod 3).
+3. **R2:** click **Restore** on Node 1. Within a few seconds:
+   - Node 2's and Node 3's pages list what their job replayed to Node 1;
+   - Node 1 turns UP and becomes primary again (see *Role changes*);
+   - both stores say **Copies: Match ✓**.
+
+To show recovery **while transactions keep running**, keep writing during step 3, e.g. by running
+C3 again or editing payments. Writes to rows the node has caught up on go to it directly; the rest
+queue behind the older writes and are replayed in order.
 
 **The API** (used by the page, and later by the test scripts). Every request accepts an optional
 `isolation` (see [Isolation level](#isolation-level)).

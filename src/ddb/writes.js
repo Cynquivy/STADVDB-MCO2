@@ -15,7 +15,7 @@
 import { randomUUID } from 'node:crypto';
 import { config, ISOLATION_LEVELS, NODES, homeNode } from '../config.js';
 import { describeError, isConnectionError } from '../db/errors.js';
-import { getStatus, isAvailable, markDown, STATUS, waitForFirstCheck } from '../db/health.js';
+import { getStatus, isWritable, markDown, STATUS, waitForFirstCheck } from '../db/health.js';
 import { getPool } from '../db/pools.js';
 import { findPayments } from './reads.js';
 import { applyRow, insertLogEntry, markApplied, markMissed, pendingFor, rowMatchesEntry } from './replicationLog.js';
@@ -103,8 +103,13 @@ async function globalWrite(
       }
     }
 
-    // 4. Write every copy still in the write, in lock order.
-    for (const n of [...tx.avail]) {
+    // 4. Write every copy still in the write, in lock order. For an INSERT, a copy that is UP goes
+    //    first and picks the ID: a RECOVERING copy may not have every row it missed yet, so its
+    //    auto-increment counter could be behind.
+    const order = op === 'INSERT'
+      ? [...tx.avail].sort((a, b) => Number(getStatus(b) === STATUS.UP) - Number(getStatus(a) === STATUS.UP))
+      : [...tx.avail];
+    for (const n of order) {
       await tx.onNode(n, async () => {
         if (op === 'INSERT' && row.payment_id === null) {
           // The first copy written picks the ID with its own auto-increment (step 3, offset = node
@@ -270,7 +275,7 @@ class GlobalTransaction {
     this.home = homeNode(storeId);
     this.copies = [1, this.home]; // the fixed lock order
     this.preferredSource = this.copies.includes(localNodeId) ? localNodeId : 1;
-    this.avail = this.copies.filter((n) => isAvailable(n)); // copies taking part in the write
+    this.avail = this.copies.filter((n) => isWritable(n)); // UP or RECOVERING: the guard decides per row (D18)
     this.missing = new Map(); // copy → why it isn't written now ('down' | 'recovering' | 'behind' | ...)
     for (const n of this.copies) if (!this.avail.includes(n)) this.missing.set(n, getStatus(n).toLowerCase());
     this.conns = new Map(); // copy → connection with an open local transaction
@@ -278,6 +283,9 @@ class GlobalTransaction {
     this.startedAt = Date.now(); // wall clock, so the concurrency page can line up transactions from different apps
     this.timeline = [];
     for (const [n, why] of this.missing) this.note(n, `skipped: ${why}`);
+    for (const n of this.avail) {
+      if (getStatus(n) === STATUS.RECOVERING) this.note(n, 'RECOVERING: written directly only if it already has every older write to this row');
+    }
   }
 
   note(node, text, extra = {}) {

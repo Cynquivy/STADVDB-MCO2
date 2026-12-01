@@ -3,6 +3,7 @@ import os from 'node:os';
 import { Router } from 'express';
 import { config, NODES } from '../config.js';
 import { refreshNow, snapshot } from '../db/health.js';
+import { recoverySnapshot } from '../ddb/recovery.js';
 
 const router = Router();
 const startedAt = new Date().toISOString();
@@ -22,13 +23,13 @@ router.get('/whoami', (req, res) => {
 
 // Latest result of the background health check (cheap: nothing is queried here).
 router.get('/status', (req, res) => {
-  res.json(snapshot());
+  res.json({ ...snapshot(), recovery: recoverySnapshot() });
 });
 
 // The page's "Check now" button: run a check immediately instead of waiting for the next one.
 router.post('/status/refresh', async (req, res) => {
   await refreshNow();
-  res.json(snapshot());
+  res.json({ ...snapshot(), recovery: recoverySnapshot() });
 });
 
 export default router;

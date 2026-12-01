@@ -5,6 +5,7 @@ import express from 'express';
 import { config, NODES } from './config.js';
 import { startHealthChecks, stopHealthChecks } from './db/health.js';
 import { closeAllPools } from './db/pools.js';
+import { startRecoveryWorker, stopRecoveryWorker } from './ddb/recovery.js';
 import adminRoutes from './routes/admin.js';
 import consistencyRoutes from './routes/consistency.js';
 import concurrencyRoutes from './routes/concurrency.js';
@@ -50,11 +51,13 @@ const server = app.listen(config.port, (err) => {
 server.on('error', exitOnListenError);
 
 startHealthChecks();
+startRecoveryWorker(); // replays missed writes from this node's replication_log (R2, R4)
 
 // pm2 sends SIGINT on reload/stop: finish cleanly so no database connections are left half-open.
 function shutdown(signal) {
   console.log(`[server] ${signal} received, shutting down`);
   stopHealthChecks();
+  stopRecoveryWorker();
   server.close(() => closeAllPools().finally(() => process.exit(0)));
   setTimeout(() => process.exit(0), 3000).unref(); // don't hang forever on a stuck connection
 }
