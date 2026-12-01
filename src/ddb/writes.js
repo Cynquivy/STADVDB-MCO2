@@ -31,7 +31,16 @@ export function insertPayment(fields, opts) {
   return globalWrite({ op: 'INSERT', storeId: fields.store_id, fields }, opts);
 }
 
-/** changes: any of { customer_id, amount, payment_date }, already validated. store_id never changes. */
+/**
+ * changes: any of { customer_id, amount, payment_date }, already validated. store_id never changes.
+ * It can also be a function of the row as locked on the primary copy, e.g. (row) => ({ amount: row.amount + 1 }):
+ * the concurrency simulation uses this to show that concurrent writers don't lose each other's updates.
+ *
+ * opts (all writes): { isolationLevel, localNodeId, holdBeforeCommitMs }
+ *   localNodeId         the node the request comes from (decides the source); default: this app's node
+ *   holdBeforeCommitMs  demo only: keep the transaction open this long (DO SLEEP) after writing the
+ *                       copies and before logging and committing, so others can be seen waiting for it
+ */
 export async function updatePayment(paymentId, changes, opts) {
   const storeId = await storeOf(paymentId);
   return globalWrite({ op: 'UPDATE', paymentId, storeId, changes }, opts);
@@ -52,10 +61,13 @@ async function storeOf(paymentId) {
 
 // ---------- the global write ----------
 
-async function globalWrite({ op, paymentId = null, storeId, fields, changes }, { isolationLevel = config.isolationLevel } = {}) {
+async function globalWrite(
+  { op, paymentId = null, storeId, fields, changes },
+  { isolationLevel = config.isolationLevel, localNodeId = config.nodeId, holdBeforeCommitMs = 0 } = {},
+) {
   if (!ISOLATION_LEVELS.includes(isolationLevel)) throw httpError(400, `Unknown isolation level: ${isolationLevel}`);
   await waitForFirstCheck(); // right after startup, every node is "not checked yet"
-  const tx = new GlobalTransaction({ op, paymentId, storeId, isolationLevel });
+  const tx = new GlobalTransaction({ op, paymentId, storeId, isolationLevel, localNodeId });
 
   try {
     if (tx.avail.length === 0) {
@@ -85,7 +97,10 @@ async function globalWrite({ op, paymentId = null, storeId, fields, changes }, {
     } else {
       const base = current[tx.avail[0]];
       if (!base) throw httpError(404, `Payment ${paymentId} not found`);
-      if (op === 'UPDATE') row = { ...base, ...changes, payment_id: paymentId, store_id: base.store_id };
+      if (op === 'UPDATE') {
+        const change = typeof changes === 'function' ? changes(base) : changes; // computed from the LOCKED row
+        row = { ...base, ...change, payment_id: paymentId, store_id: base.store_id };
+      }
     }
 
     // 4. Write every copy still in the write, in lock order.
@@ -113,6 +128,16 @@ async function globalWrite({ op, paymentId = null, storeId, fields, changes }, {
       });
     }
     if (tx.avail.length === 0) throw httpError(503, `Every copy failed (${tx.describeMissing()}). Nothing was saved.`);
+
+    // Demo only (concurrency page): every copy now holds the change, uncommitted and row-locked.
+    // Keeping the transaction open here lets other transactions be seen waiting for the lock, or
+    // (under READ UNCOMMITTED) reading the uncommitted value. DO SLEEP runs inside MySQL, like the
+    // hands-on exercises.
+    if (holdBeforeCommitMs > 0) {
+      const n = tx.avail[0];
+      tx.note(n, `holding the transaction open ${holdBeforeCommitMs} ms before committing (DO SLEEP)`);
+      await tx.onNode(n, () => tx.run(n, 'DO SLEEP(?)', [holdBeforeCommitMs / 1000]));
+    }
 
     // 5. Log the change for the other copy, in the source's own transaction (transactional outbox).
     const { src, logIds } = await writeLogEntries(tx, row);
@@ -236,7 +261,7 @@ async function commitSource(tx, src) {
 // ---------- one global transaction: a local transaction on each copy ----------
 
 class GlobalTransaction {
-  constructor({ op, paymentId, storeId, isolationLevel }) {
+  constructor({ op, paymentId, storeId, isolationLevel, localNodeId }) {
     this.id = randomUUID();
     this.op = op;
     this.paymentId = paymentId;
@@ -244,18 +269,19 @@ class GlobalTransaction {
     this.isolationLevel = isolationLevel;
     this.home = homeNode(storeId);
     this.copies = [1, this.home]; // the fixed lock order
-    this.preferredSource = this.copies.includes(config.nodeId) ? config.nodeId : 1;
+    this.preferredSource = this.copies.includes(localNodeId) ? localNodeId : 1;
     this.avail = this.copies.filter((n) => isAvailable(n)); // copies taking part in the write
     this.missing = new Map(); // copy → why it isn't written now ('down' | 'recovering' | 'behind' | ...)
     for (const n of this.copies) if (!this.avail.includes(n)) this.missing.set(n, getStatus(n).toLowerCase());
     this.conns = new Map(); // copy → connection with an open local transaction
     this.started = performance.now();
+    this.startedAt = Date.now(); // wall clock, so the concurrency page can line up transactions from different apps
     this.timeline = [];
     for (const [n, why] of this.missing) this.note(n, `skipped: ${why}`);
   }
 
-  note(node, text) {
-    this.timeline.push({ ms: Math.round(performance.now() - this.started), node, text });
+  note(node, text, extra = {}) {
+    this.timeline.push({ ms: Math.round(performance.now() - this.started), node, text, ...extra });
   }
 
   conn(n) {
@@ -283,7 +309,7 @@ class GlobalTransaction {
       [this.paymentId],
     );
     const waited = Math.round(performance.now() - t0);
-    this.note(n, `locked row ${this.paymentId}${waited >= 50 ? ` (waited ${waited} ms for another write)` : ''}${rows[0] ? '' : ' (not on this copy)'}`);
+    this.note(n, `locked row ${this.paymentId}${waited >= 50 ? ` (waited ${waited} ms for another transaction)` : ''}${rows[0] ? '' : ' (not on this copy)'}`, { waitedMs: waited });
     return rows[0] ?? null;
   }
 
@@ -364,6 +390,7 @@ class GlobalTransaction {
       committed: committed.sort(lockOrder),
       pending: [...this.missing].map(([node, why]) => ({ node, why })).sort((a, b) => lockOrder(a.node, b.node)),
       isolationLevel: this.isolationLevel,
+      startedAt: this.startedAt,
       ms: Math.round(performance.now() - this.started),
       timeline: this.timeline,
     };

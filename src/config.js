@@ -50,10 +50,16 @@ if (!NODE_IDS.includes(nodeId)) {
   throw new Error(`NODE_ID must be 1, 2 or 3 (got "${process.env.NODE_ID ?? ''}"). Set it in .env.`);
 }
 
-// Normalise "repeatable   read" → "REPEATABLE READ" and reject anything that isn't a real level.
-const isolationLevel = (process.env.ISOLATION_LEVEL || 'REPEATABLE READ').trim().toUpperCase().replace(/\s+/g, ' ');
-if (!ISOLATION_LEVELS.includes(isolationLevel)) {
-  throw new Error(`ISOLATION_LEVEL must be one of: ${ISOLATION_LEVELS.join(', ')} (got "${isolationLevel}")`);
+// "read committed", "READ-COMMITTED", "read_committed" → "READ COMMITTED". Anything else → null.
+// Used for .env and for the `isolation` parameter of every API request.
+export function normalizeIsolationLevel(value) {
+  const level = String(value ?? '').trim().toUpperCase().replace(/[-_\s]+/g, ' ');
+  return ISOLATION_LEVELS.includes(level) ? level : null;
+}
+
+const isolationLevel = normalizeIsolationLevel(process.env.ISOLATION_LEVEL || 'REPEATABLE READ');
+if (!isolationLevel) {
+  throw new Error(`ISOLATION_LEVEL must be one of: ${ISOLATION_LEVELS.join(', ')} (got "${process.env.ISOLATION_LEVEL}")`);
 }
 
 export const config = Object.freeze({

@@ -1,99 +1,86 @@
-// Concurrency simulation API endpoints.
-// POST /api/concurrency/simulate - Execute a concurrency test case
-// POST /api/concurrency/reset - Reset test data to known state
-
+// Concurrency simulation API (CLAUDE.md M4). The logic is in src/ddb/concurrency.js.
+//
+//   POST /api/concurrency/run          the page calls this: runs one case (C1, C2 or C3) and
+//        { case, isolation, paymentId, nodes: [1, 2], writer?, operation?, holdMs? }
+//   POST /api/concurrency/transaction  apps call this on each other: runs ONE planned transaction
+//                                      on behalf of this app's node
 import { Router } from 'express';
-import { ISOLATION_LEVELS } from '../config.js';
-import { simulateConcurrency, resetTestData } from '../ddb/concurrency.js';
+import { config, ISOLATION_LEVELS, NODE_IDS, NODES, normalizeIsolationLevel } from '../config.js';
+import { CASES, HOLD_MS, runScenario, runTransaction } from '../ddb/concurrency.js';
 
 const router = Router();
+const app = { nodeId: config.nodeId, name: NODES[config.nodeId].name };
+const OPERATIONS = ['UPDATE', 'DELETE'];
 
-// Validate request input
-function validateSimulationRequest(body) {
-  const errors = [];
+router.post('/concurrency/run', async (req, res) => {
+  const b = bodyOf(req);
+  const caseId = String(b.case ?? '').toUpperCase();
+  if (!CASES.includes(caseId)) throw badRequest(`case must be one of ${CASES.join(', ')}`);
+  const isolationLevel = isolation(b.isolation);
+  const paymentId = int(b.paymentId, 'paymentId', 1, 4294967295);
 
-  if (!body.case || !['READ-READ', 'WRITE-READ', 'WRITE-WRITE'].includes(body.case)) {
-    errors.push('case must be READ-READ, WRITE-READ, or WRITE-WRITE');
+  const nodes = Array.isArray(b.nodes) ? [...new Set(b.nodes.map(Number))] : [];
+  if (nodes.length < 2 || !nodes.every((n) => NODE_IDS.includes(n))) {
+    throw badRequest('nodes must list at least 2 different nodes out of 1, 2 and 3');
   }
+  const writer = b.writer == null ? nodes[0] : Number(b.writer);
+  if (caseId === 'C2' && !nodes.includes(writer)) throw badRequest('writer must be one of the chosen nodes');
+  const operation = String(b.operation ?? 'UPDATE').toUpperCase();
+  if (!OPERATIONS.includes(operation)) throw badRequest('operation must be UPDATE or DELETE');
+  const holdMs = b.holdMs == null ? HOLD_MS.default : int(b.holdMs, 'holdMs', HOLD_MS.min, HOLD_MS.max);
 
-  if (!body.isolationLevel || !ISOLATION_LEVELS.includes(body.isolationLevel)) {
-    errors.push(`isolationLevel must be one of: ${ISOLATION_LEVELS.join(', ')}`);
+  res.json({ app, ...(await runScenario({ caseId, isolationLevel, paymentId, nodes, writer, operation, holdMs })) });
+});
+
+// Only another app's /concurrency/run should call this, always for this app's own node.
+router.post('/concurrency/transaction', async (req, res) => {
+  const b = bodyOf(req);
+  const asNode = Number(b.asNode);
+  if (asNode !== config.nodeId) throw badRequest(`This is ${app.name}'s app; it only runs transactions for ${app.name}`);
+  const role = b.role;
+  if (!['reader', 'writer'].includes(role)) throw badRequest('role must be reader or writer');
+  const spec = {
+    asNode,
+    role,
+    op: role === 'writer' ? String(b.op ?? '').toUpperCase() : null,
+    paymentId: int(b.paymentId, 'paymentId', 1, 4294967295),
+    storeId: int(b.storeId, 'storeId', 1, 2),
+    isolationLevel: isolation(b.isolationLevel),
+    startDelayMs: int(b.startDelayMs ?? 0, 'startDelayMs', 0, 60_000),
+    holdMs: int(b.holdMs ?? 0, 'holdMs', 0, HOLD_MS.max),
+    readAtMs: Array.isArray(b.readAtMs) ? b.readAtMs.slice(0, 5).map((v) => int(v, 'readAtMs', 0, 60_000)) : [],
+  };
+  if (role === 'writer' && !OPERATIONS.includes(spec.op)) throw badRequest('op must be UPDATE or DELETE');
+  res.json(await runTransaction(spec));
+});
+
+// ---------- input checks ----------
+
+function bodyOf(req) {
+  if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+    throw badRequest('Send a JSON object (Content-Type: application/json)');
   }
-
-  if (!body.store || ![1, 2].includes(Number(body.store))) {
-    errors.push('store must be 1 or 2');
-  }
-
-  if (!body.paymentId || Number.isNaN(Number(body.paymentId))) {
-    errors.push('paymentId must be a valid number');
-  }
-
-  if (body.nodes && (!Array.isArray(body.nodes) || body.nodes.length < 2)) {
-    errors.push('nodes must be an array with at least 2 elements');
-  }
-
-  if (body.holdDuration && (Number.isNaN(Number(body.holdDuration)) || Number(body.holdDuration) < 1 || Number(body.holdDuration) > 60)) {
-    errors.push('holdDuration must be a number between 1 and 60');
-  }
-
-  return errors;
+  return req.body;
 }
 
-// Execute concurrency simulation
-router.post('/concurrency/simulate', async (req, res) => {
-  const errors = validateSimulationRequest(req.body);
-
-  if (errors.length > 0) {
-    return res.status(400).json({
-      error: 'Invalid request',
-      details: errors,
-    });
+function int(v, label, min, max) {
+  const n = Number(v);
+  if (v === null || v === '' || !Number.isInteger(n) || n < min || n > max) {
+    throw badRequest(`${label} must be a whole number from ${min} to ${max}`);
   }
+  return n;
+}
 
-  try {
-    const result = await simulateConcurrency({
-      case: req.body.case,
-      isolationLevel: req.body.isolationLevel,
-      store: Number(req.body.store),
-      paymentId: Number(req.body.paymentId),
-      operation: req.body.operation || null,
-      nodes: req.body.nodes || [1, 2],
-      holdDuration: Number(req.body.holdDuration) || 5,
-    });
+function isolation(v) {
+  const level = normalizeIsolationLevel(v);
+  if (!level) throw badRequest(`isolation must be one of: ${ISOLATION_LEVELS.join(', ')}`);
+  return level;
+}
 
-    res.status(200).json(result);
-  } catch (err) {
-    console.error('[concurrency] Simulation error:', err);
-    res.status(500).json({
-      error: 'Simulation failed',
-      details: err.message,
-    });
-  }
-});
-
-// Reset test data
-router.post('/concurrency/reset', async (req, res) => {
-  if (!req.body.paymentId || !req.body.store) {
-    return res.status(400).json({
-      error: 'Invalid request',
-      details: ['paymentId and store are required'],
-    });
-  }
-
-  try {
-    const result = await resetTestData({
-      paymentId: Number(req.body.paymentId),
-      store: Number(req.body.store),
-    });
-
-    res.status(200).json(result);
-  } catch (err) {
-    console.error('[concurrency] Reset error:', err);
-    res.status(500).json({
-      error: 'Reset failed',
-      details: err.message,
-    });
-  }
-});
+function badRequest(message) {
+  const err = new Error(message);
+  err.status = 400;
+  return err;
+}
 
 export default router;

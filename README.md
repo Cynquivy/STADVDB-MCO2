@@ -12,7 +12,9 @@ app runs on all three**. Users can read and write from any node, and the app:
 We wrote the replication and recovery logic ourselves (in `src/ddb/`). MySQL's built-in replication
 is **not** used; the rubric penalises it.
 
-> **Status:** steps 1 (node status page), 2 (reads), 3 (writes), and 4 (concurrency simulation) are built. Steps 5 (recovery) and 6 (test scripts) are still pending. See [Running it](#running-it) and the [build plan](#build-plan).
+> **Status:** steps 1–4 (status page, reads, writes, concurrency page) are built but not deployed
+> yet. Steps 5 (recovery) and 6 (test scripts) are still to do. See [Running it](#running-it) and
+> the [build plan](#build-plan).
 
 ---
 
@@ -133,6 +135,7 @@ and pick the best one from the results:
   write on that page, and is remembered in your browser.
 - **API / test scripts:** add `isolation` to any request, e.g. `?isolation=SERIALIZABLE` or
   `"isolation": "READ COMMITTED"` in the JSON body.
+- **Concurrency page:** pick the level for each run ([what each level shows](#using-the-concurrency-page)).
 
 Writes always lock their row (`SELECT … FOR UPDATE`), whatever the level.
 
@@ -147,7 +150,7 @@ We build in this order. **After each step, the app is deployed on all three VMs.
 | 1 | **Node status page** | Connects to all 3 databases and shows which nodes are up or down, and which copy of each store is primary. Kill / Restore buttons stop and start a node's MySQL. Deployed to all 3 VMs first to prove the setup works. Reused in the recovery demo. | Setup works | Built, not deployed |
 | 2 | **Reads** | List and search payments. Reads from the local node, and falls back to another node when one is down. | Data stays available | Built, not deployed |
 | 3 | **Writes** | Insert, update and delete, routed by `store_id` to the home node plus Node 1, using the lock order above. Isolation level becomes a setting. Adds a consistency check. | Copies stay in sync | Built, not deployed |
-| 4 | **Concurrency Simulation page** | Interactive page to run concurrency tests (Read-Read, Write-Read, Write-Write) under all 4 isolation levels. Executes actual concurrent transactions with configurable hold duration. Shows transaction states, observed values, timing, and consistency verification. | Concurrency cases 1–3 | Built |
+| 4 | **Concurrency page** | Runs C1–C3 under any isolation level: each node's own app starts its transaction at the same time, writes go through the real write path, and `DO SLEEP` holds transactions open like in the hands-on. Shows every step in time order and both copies afterwards. | Concurrency cases 1–3 | Built, not deployed |
 | 5 | **Recovery** | Writes that can't reach a node go to the `replication_log`. A background job replays them in order when the node is back. | Recovery cases 1–4 | To do |
 | 6 | **Test scripts** | Python threads hitting the 3 app URLs, like the hands-on scripts. Each case runs 3+ times, and the logs are saved. | Evidence for the report | To do |
 
@@ -259,6 +262,10 @@ Then check writes: on Node 3's page, add a payment for **Store 1**. The *Last wr
 say *Committed on Node 1 + Node 2* and *Copies match*. Edit it from Node 2's page, delete it from
 Node 1's page, and the status page should still say **Copies: Match ✓** for both stores.
 
+Then check the concurrency page: on any node's page, open **Concurrency**, click *New test payment*,
+and run C2 under READ UNCOMMITTED with all three nodes. Every node card should say *Ran on Node X's
+app*, and the readers should show a dirty read.
+
 ### Reading the status page
 | Part | Meaning |
 |---|---|
@@ -346,6 +353,51 @@ step 5; until then the node stays RECOVERING, and reads and writes keep avoiding
   - 404: no such payment;
   - 409: another write held the row too long (try again);
   - 503: no copy available.
+
+### Using the concurrency page
+Open **Concurrency** in the nav. Choose a case, an isolation level and at least 2 nodes, then click
+**Run Simulation**.
+
+**Choosing a payment.** The page fills in the newest payment of the chosen store. Click **New test
+payment** to add a fresh one (customer 1, amount 10.00), so the original Sakila rows stay untouched.
+After a run, **Reset Test Data** puts the payment back as it was, through the normal write path (a
+deleted payment is added again, with a new ID).
+
+**What each case does** (H = the hold duration, 1–8 s):
+
+| Case | Schedule |
+|---|---|
+| **C1** Read-Read | Every chosen node reads the payment at 0 and again at H, in one transaction. |
+| **C2** Write-Read | The writer adds 1.00 (or deletes it) at 0.2H, then holds its transaction open until about 0.8H before committing. The other nodes read at 0 (before), 0.5H (during the hold) and 1.2H (after the commit), all in one transaction. |
+| **C3** Write-Write | Every chosen node adds 1.00 (or deletes it) at the same moment; each holds its transaction H/2 before committing. |
+
+Each transaction is started by **its own node's app**: the page's app sends it to the others. If a
+node's app isn't reachable (e.g. on a laptop before deploying), that transaction runs in the page's
+app *as* that node, and its card says so. Writes use the same write path as the payments page (lock
+Node 1's row first, then the home node's, replication log). Reads are plain `SELECT`s, so the
+isolation level decides what they see.
+
+**What you should see** (checked on a local 3-node cluster; copies matched after every run):
+
+| Level | C1 | C2: what the readers see | C3 (3 writers) |
+|---|---|---|---|
+| READ UNCOMMITTED | same value, no waiting | 10.00 → **11.00** → 11.00: **dirty read** (read #2 sees the uncommitted value) | writers queue on Node 1's lock (≈ H/2, H); 3 × +1.00 = +3.00, no lost update |
+| READ COMMITTED | same | 10.00 → 10.00 → **11.00**: **non-repeatable read** | same |
+| REPEATABLE READ | same | 10.00 → 10.00 → 10.00: **repeatable** (the reader keeps its snapshot) | same |
+| SERIALIZABLE | same (shared locks don't block each other) | 10.00 → 10.00 → 10.00, and **the writer waits** for the readers' locks | same |
+
+The **Verification** card lists these observations, what the level should show, and PASS/FAIL (the
+copies must agree, and in C3 no update may be lost). The **Timeline** lists every step of every
+transaction in time order, including which copy it touched. The server logs one line per run
+(`[concurrency] C2 READ COMMITTED ... PASS`).
+
+**API** (for the step-6 test scripts):
+- `POST /api/concurrency/run` with JSON
+  `{ "case": "C2", "isolation": "READ COMMITTED", "paymentId": 16051, "nodes": [1, 2, 3], "writer": 1, "operation": "UPDATE", "holdMs": 3000 }`.
+  `writer` is only used for C2 (default: the first node); `operation` is `UPDATE` or `DELETE`.
+  It returns `passed`, `notes`, `transactions` (each with its `events`, `reads` or `write`) and
+  `after` (every copy of the payment).
+- `POST /api/concurrency/transaction` is what the apps call on each other; you don't need it.
 
 ### Useful commands on a VM
 ```bash
