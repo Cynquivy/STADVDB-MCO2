@@ -11,7 +11,7 @@
 // SERIALIZABLE); without it, ISOLATION_LEVEL from .env is used. This is how the tests run every
 // case under all four levels.
 import { Router } from 'express';
-import { config, ISOLATION_LEVELS, NODES, STORE_IDS } from '../config.js';
+import { config, ISOLATION_LEVELS, NODES, normalizeIsolationLevel, STORE_IDS } from '../config.js';
 import { findPayments } from '../ddb/reads.js';
 import { deletePayment, insertPayment, updatePayment } from '../ddb/writes.js';
 
@@ -178,8 +178,8 @@ function now() {
 // "read committed", "READ-COMMITTED", "read_committed" → "READ COMMITTED". Missing → the .env default.
 function isolation(v) {
   if (!given(v)) return {};
-  const level = String(v).trim().toUpperCase().replace(/[-_\s]+/g, ' ');
-  if (!ISOLATION_LEVELS.includes(level)) throw badRequest(`isolation must be one of: ${ISOLATION_LEVELS.join(', ')}`);
+  const level = normalizeIsolationLevel(v);
+  if (!level) throw badRequest(`isolation must be one of: ${ISOLATION_LEVELS.join(', ')}`);
   return { isolationLevel: level };
 }
 

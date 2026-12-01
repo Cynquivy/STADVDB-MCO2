@@ -29,6 +29,7 @@
 }
 
 * { box-sizing: border-box; }
+[hidden] { display: none !important; } /* elements with display: flex/grid must still hide */
 
 body {
   margin: 0;
@@ -174,6 +175,10 @@ h1 {
   border-radius: var(--radius-md);
   background: var(--down-bg);
   color: var(--down);
+}
+.banner.banner-success {
+  background: var(--up-bg);
+  color: var(--up);
 }
 
 /* ---------- status page: toolbar, roles, events ---------- */
@@ -418,6 +423,201 @@ h1 {
 .btn-danger:hover:not(:disabled) { background: rgba(179, 50, 58, 0.18); }
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 
+/* ---------- concurrency: configuration panel ---------- */
+.config-panel {
+  margin-top: 32px;
+  padding: 32px;
+  border-radius: var(--radius-md);
+  background: var(--lavender);
+}
+.config-panel h2 {
+  margin: 0 0 24px;
+  font-size: 20px;
+  font-weight: 480;
+  letter-spacing: 0.2px;
+}
+.config-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 20px 24px;
+}
+.checkbox-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.checkbox-group label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--ink);
+  font-size: 15px;
+  cursor: pointer;
+}
+.checkbox-group input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  cursor: pointer;
+}
+.config-actions {
+  display: flex;
+  gap: 12px;
+  margin-top: 24px;
+  grid-column: 1 / -1;
+  flex-wrap: wrap;
+}
+.btn-secondary {
+  height: 40px;
+  padding: 0 20px;
+  border: 0;
+  border-radius: var(--radius-xl);
+  background: rgba(82, 102, 235, 0.1);
+  color: var(--primary);
+  font: inherit;
+  font-weight: 420;
+  cursor: pointer;
+}
+.btn-secondary:disabled { opacity: 0.6; cursor: progress; }
+
+/* ---------- concurrency: node cards ---------- */
+.node-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 24px;
+  margin-top: 32px;
+}
+.node-cards .node-card {
+  padding: 24px;
+}
+.node-cards .node-card h3 {
+  margin: 0 0 16px;
+  font-size: 18px;
+  font-weight: 480;
+  letter-spacing: 0.18px;
+}
+.card-content {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.card-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  align-items: start;
+  font-size: 14px;
+}
+.card-row .label {
+  color: var(--ink-secondary);
+  font-weight: 500;
+}
+.card-row .value {
+  text-align: right;
+  font-family: ui-monospace, 'Cascadia Code', Consolas, monospace;
+  font-size: 13px;
+}
+
+/* ---------- concurrency: results panel ---------- */
+.results-panel {
+  margin-top: 40px;
+}
+.results-panel h2 {
+  margin: 0 0 24px;
+  font-size: 20px;
+  font-weight: 480;
+  letter-spacing: 0.2px;
+}
+.results-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 24px;
+}
+.result-card {
+  padding: 24px;
+  border-radius: var(--radius-md);
+  background: var(--lavender);
+}
+.result-card h3 {
+  margin: 0 0 16px;
+  font-size: 16px;
+  font-weight: 480;
+  letter-spacing: 0.16px;
+}
+.tx-summary,
+.observed-values,
+.execution-timing,
+.db-consistency,
+.replication-status,
+.verification-result {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 14px;
+}
+.tx-summary div,
+.observed-values div,
+.execution-timing div,
+.db-consistency div,
+.replication-status div,
+.verification-result div {
+  display: grid;
+  grid-template-columns: 140px 1fr;
+  gap: 12px;
+  align-items: start;
+}
+.tx-summary .label,
+.observed-values .label,
+.execution-timing .label,
+.db-consistency .label,
+.replication-status .label,
+.verification-result .label {
+  color: var(--ink-secondary);
+  font-weight: 500;
+}
+.tx-summary .value,
+.observed-values .value,
+.execution-timing .value,
+.db-consistency .value,
+.replication-status .value,
+.verification-result .value {
+  font-family: ui-monospace, 'Cascadia Code', Consolas, monospace;
+  font-size: 13px;
+  word-break: break-word;
+}
+.pass-badge {
+  display: inline-block;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  background: var(--up-bg);
+  color: var(--up);
+  font-size: 12px;
+  font-weight: 500;
+}
+.fail-badge {
+  display: inline-block;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  background: var(--down-bg);
+  color: var(--down);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+/* ---------- concurrency: additions for the reworked page ---------- */
+.banner.banner-info { background: rgba(82, 102, 235, 0.1); color: var(--ink); }
+.field-action { align-self: flex-start; margin-top: 4px; }
+.plan-text { grid-column: 1 / -1; margin: 0; color: var(--ink-secondary); font-size: 15px; line-height: 1.45; }
+.node-cards .node-card .node-head h3 { margin: 0; }
+.node-cards .node-card .node-head { margin-bottom: 4px; }
+.notes { margin: 4px 0 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 8px; }
+.notes li { display: flex; gap: 8px; line-height: 1.4; }
+.notes li span { flex-shrink: 0; width: 14px; font-weight: 500; text-align: center; }
+.note-ok span { color: var(--up); }
+.note-warn { color: var(--recovering); }
+.note-info span { color: var(--ink-secondary); }
+.timeline-card { margin-top: 24px; }
+.timeline-card .data td.step-text { white-space: normal; }
+
 /* ---------- small screens ---------- */
 @media (max-width: 767px) {
   .nav { flex-wrap: wrap; gap: 12px; padding: 12px 16px; }
@@ -426,10 +626,24 @@ h1 {
   h1 { font-size: 32px; }
   .node-card { padding: 24px; }
   .facts div { grid-template-columns: 1fr; gap: 2px; }
-  .filters, .results { padding: 20px 16px; }
-  .filter-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .filters, .results, .config-panel { padding: 20px 16px; }
+  .filter-grid, .config-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
   .route, .write { padding: 16px; }
   .write-facts div { grid-template-columns: 1fr; gap: 2px; }
   .toolbar-actions, .input.input-sm { width: 100%; }
   .event-list li { flex-direction: column; gap: 2px; }
+  .card-row {
+    grid-template-columns: 1fr;
+    gap: 2px;
+  }
+  .card-row .value {
+    text-align: left;
+  }
+  .config-actions {
+    grid-column: auto;
+    flex-direction: column;
+  }
+  .config-actions button {
+    width: 100%;
+  }
 }
