@@ -13,8 +13,9 @@ We wrote the replication and recovery logic ourselves (in `src/ddb/`). MySQL's b
 is **not** used; the rubric penalises it.
 
 > **Status:** steps 1–5 (status page, reads, writes, concurrency page, recovery) are deployed on all
-> 3 VMs (2026-12-02). Step 6 (test scripts) is still to do. See [Running it](#running-it) and the
-> [build plan](#build-plan).
+> 3 VMs (2026-12-02). Step 6, the [test scripts](#test-scripts-step-6), was run on the cloud on
+> 2026-12-04 and every run passed (48/48 concurrency, 12/12 recovery; results in `tests/results/`).
+> See [Running it](#running-it) and the [build plan](#build-plan).
 
 ---
 
@@ -166,7 +167,7 @@ We build in this order. **After each step, the app is deployed on all three VMs.
 | 3 | **Writes** | Insert, update and delete, routed by `store_id` to the home node plus Node 1, using the lock order above. Isolation level becomes a setting. Adds a consistency check. | Copies stay in sync | Deployed |
 | 4 | **Concurrency page** | Runs C1–C3 under any isolation level: each node's own app starts its transaction at the same time, writes go through the real write path, and `DO SLEEP` holds transactions open like in the hands-on. Shows every step in time order and both copies afterwards. | Concurrency cases 1–3 | Deployed |
 | 5 | **Recovery** | Writes that can't reach a node go to the `replication_log`. A background job replays them in order when the node is back. | Recovery cases 1–4 | Deployed |
-| 6 | **Test scripts** | Python threads hitting the 3 app URLs, like the hands-on scripts. Each case runs 3+ times, and the logs are saved. | Evidence for the report | To do |
+| 6 | **Test scripts** | Python threads hitting the 3 app URLs, like the hands-on scripts. Each case runs 3+ times, and the logs are saved. | Evidence for the report | Run on the cloud 2026-12-04: 60/60 passed |
 
 After that: the report, slides and test PDF.
 
@@ -374,7 +375,7 @@ To show recovery **while transactions keep running**, keep writing during step 3
 C3 again or editing payments. Writes to rows the node has caught up on go to it directly; the rest
 queue behind the older writes and are replayed in order.
 
-**The API** (used by the page, and later by the test scripts). Every request accepts an optional
+**The API** (used by the page and the test scripts). Every request accepts an optional
 `isolation` (see [Isolation level](#isolation-level)).
 
 | Request | Does |
@@ -440,7 +441,68 @@ transaction in time order, including which copy it touched. The server logs one 
   `writer` is only used for C2 (default: the first node); `operation` is `UPDATE` or `DELETE`.
   It returns `passed`, `notes`, `transactions` (each with its `events`, `reads` or `write`) and
   `after` (every copy of the payment).
-- `POST /api/concurrency/transaction` is what the apps call on each other; you don't need it.
+- `POST /api/concurrency/transaction` runs ONE transaction on behalf of this app's node. The apps
+  call it on each other, and `tests/concurrency_cases.py` calls it directly, one thread per node.
+
+### Test scripts (step 6)
+Two Python scripts in `tests/` run every test case **3 times** and log the results (spec Step 5).
+They use only Python's standard library (Python 3.9 or newer), so there is nothing to install.
+They talk only to the apps' HTTP API, like the pages do.
+
+| Script | Cases | Takes about |
+|---|---|---|
+| `tests/concurrency_cases.py` | C1, C2 and C3 under all 4 isolation levels, plus **V1**: the throughput of mixed reads and writes per level (the evidence for choosing a level) | 5–8 minutes |
+| `tests/recovery_cases.py` | R1 + R2 (Node 1 fails and comes back) and R3 + R4 (Node 3 fails and comes back), each while 6 threads keep writing | 4–6 minutes |
+
+**Before running them on the cloud:**
+- Every node must be UP. The scripts check this and won't start otherwise.
+- Stop any laptop app that is connected to the cloud databases. It would run a second recovery
+  worker, and the replays it does wouldn't show in the results.
+- The recovery script needs the admin token. In cmd: `set MCO2_ADMIN_TOKEN=<the token>`, or put it
+  in `ADMIN_TOKEN` in your `.env`. Otherwise the script asks for it.
+
+Run them from the repo folder, **one at a time** (the recovery script stops nodes, which would spoil
+a concurrency run):
+```
+python tests/concurrency_cases.py
+python tests/recovery_cases.py
+```
+Each one asks before it changes anything (`--yes` skips the question). Useful options:
+- `--runs 1` for a quick try;
+- `--cases C2` or `--levels "READ COMMITTED"` to run only some of them;
+- `--operation both` to also run C2 and C3 with DELETE;
+- `--scenarios fragment --fragment 2` to run R3/R4 with Node 2;
+- `--help` lists everything.
+
+**What they change:** they create test payments (amount 10.00, or 50.00 for V1) and delete them at
+the end (`--keep-rows` keeps them). The recovery script stops and restarts MySQL on Node 1 and
+Node 3. It always restarts a node it stopped, even when you press Ctrl+C.
+
+**Results** go to `tests/results/<date>_concurrency/` or `.../<date>_recovery/`:
+- `summary.md`: the test script in the STSWENG layout. Each case has its description,
+  pre-conditions and steps, then one row per run with the test data, expected result, actual result
+  and Pass/Fail. Copy it into the Test PDF and the report's appendix. It also has two comparison
+  tables: the isolation levels side by side (C2 anomalies, C3 lost updates, V1 throughput), and the
+  recovery runs at a glance.
+- `runs.csv`: the measurements of every run, for the report's tables and charts.
+- `responses.raw`: every API answer the checks used (git-ignored).
+
+**When a run passes:**
+
+| Case | Passes when |
+|---|---|
+| C1 | Every reader sees the same value, and no reader waits for another. |
+| C2 | Each reader sees what its level should show: RU a dirty read, RC a non-repeatable read, RR the same value every time, SERIALIZABLE the same value with the writer waiting. The copies end with the writer's value. |
+| C3 | Every writer commits, one after another (each waits for the previous one's lock), and no update is lost. |
+| V1 | No errors except lock-conflict aborts (409), and both copies of every hot row match. |
+| R1 / R3 | Every write during the outage succeeds and says the failed node is still owed it. The primary roles fail over. |
+| R2 / R4 | The node comes back UP while writes continue, every write succeeds, and the logs empty. Every test payment holds its last written value on both copies, which also shows the replays kept their order. Node 1 is primary again. |
+
+Every run also needs the copies of its rows to match and the global consistency check to pass.
+
+**Trying the scripts on another cluster** (e.g. a local one without `systemctl`): `--urls` points
+them at other apps, and `--kill-cmd` / `--restore-cmd` give the commands that stop and start a
+node's MySQL, with `{node}` for its number.
 
 ### Useful commands on a VM
 ```bash
