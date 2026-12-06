@@ -13,6 +13,8 @@ const els = {
   nodeBoxes: [...document.querySelectorAll('input[name="nodes"]')],
   writerField: document.getElementById('writer-field'),
   writer: document.getElementById('writer-node'),
+  failureField: document.getElementById('failure-field'),
+  failure: document.getElementById('writer-failure'),
   hold: document.getElementById('transaction-hold'),
   planText: document.getElementById('plan-text'),
   run: document.getElementById('run-simulation'),
@@ -38,6 +40,7 @@ function config() {
     writer: Number(els.writer.value) || nodes[0],
     operation: els.operation.value,
     holdMs: Math.round(Number(els.hold.value) * 1000),
+    failAt: els.caseSelect.value === 'C2' && els.failure.value ? els.failure.value : null, // C2's writer only
   };
 }
 
@@ -53,8 +56,12 @@ function describePlan() {
   }
   if (c.case === 'C2') {
     const readers = c.nodes.filter((n) => n !== c.writer);
-    return `Node ${c.writer} ${op} at ${s(0.2 * H)} and holds its transaction open until about ${s(0.8 * H)} before committing. ` +
-      `${nodes(readers)} read the payment at 0 s (before the write), ${s(0.5 * H)} (during the hold) and ${s(1.2 * H)} (after the commit), all in one transaction.`;
+    const end = {
+      'before-commit': `then FAILS before committing: every copy (and its log entry) is rolled back`,
+      'after-source-commit': `then commits its first copy and its app "crashes" before committing the second; the recovery worker must replay it (the page waits for that)`,
+    }[c.failAt] ?? 'before committing';
+    return `Node ${c.writer} ${op} at ${s(0.2 * H)} and holds its transaction open until about ${s(0.8 * H)}, ${end}. ` +
+      `${nodes(readers)} read the payment at 0 s (before the write), ${s(0.5 * H)} (during the hold) and ${s(1.2 * H)} (after it ends), all in one transaction.`;
   }
   return `${nodes(c.nodes)} all try at 0 s: each ${op}, holding its transaction open ${s(H / 2)} before committing.`;
 }
@@ -63,6 +70,7 @@ function onConfigChange() {
   const c = config();
   els.operation.disabled = c.case === 'C1';
   els.writerField.hidden = c.case !== 'C2';
+  els.failureField.hidden = c.case !== 'C2';
   // The writer must be one of the chosen nodes.
   const current = Number(els.writer.value);
   els.writer.innerHTML = c.nodes.map((n) => `<option value="${n}">Node ${n}</option>`).join('');
@@ -113,7 +121,9 @@ async function newTestPayment() {
 async function runSimulation() {
   const c = config();
   if (!Number.isInteger(c.paymentId) || c.paymentId < 1) return showBanner('Enter a payment ID, or click "New test payment".');
-  setBusy(true, `Running ${c.case} under ${c.isolation}… (about ${Math.ceil((c.holdMs * 2.2) / 1000)} s)`);
+  // A simulated crash also waits for the recovery worker (the grace period, then a replay).
+  const seconds = Math.ceil((c.holdMs * 2.2) / 1000) + (c.failAt === 'after-source-commit' ? 8 : 0);
+  setBusy(true, `Running ${c.case} under ${c.isolation}… (about ${seconds} s)`);
   try {
     const res = await fetch('/api/concurrency/run', {
       method: 'POST',
@@ -182,15 +192,25 @@ function render(r) {
 function transactionCard(t) {
   const status = t.status === 'COMMITTED'
     ? '<span class="badge badge-up"><span class="dot"></span>Committed</span>'
-    : `<span class="badge badge-down"><span class="dot"></span>${esc(t.error && /not found/i.test(t.error) ? 'Nothing to do' : 'Failed')}</span>`;
+    : t.status === 'ROLLED BACK'
+      ? '<span class="badge badge-recovering"><span class="dot"></span>Rolled back</span>'
+      : `<span class="badge badge-down"><span class="dot"></span>${esc(t.error && /not found/i.test(t.error) ? 'Nothing to do' : 'Failed')}</span>`;
   const rows = [['Ran on', esc(t.ranOn ?? '—')]];
+  const nodes = (ids) => ids.map((n) => `Node ${esc(n)}`).join(' + ');
   if (t.role === 'reader') {
     if (t.copy) rows.push(['Read from', `Node ${esc(t.copy)}'s copy`]);
     if (t.reads?.length) {
       rows.push(['Values read', t.reads.map((x) => `${money(x.amount)} <span class="muted">at ${secs(x.at)}${x.waitedMs >= 50 ? `, waited ${x.waitedMs} ms` : ''}</span>`).join('<br>')]);
     }
+  } else if (t.status === 'ROLLED BACK' && t.write) {
+    // T1: wrote every copy, then failed before committing.
+    rows.push(['Wrote, then failed', t.op === 'DELETE' ? 'a DELETE' : `amount ${money(t.write.attempted?.amount)} (never committed)`]);
+    rows.push(['Rolled back on', `${nodes(t.write.rolledBack)}, log entry included`]);
+    rows.push(['Waited for lock', t.write.waitedMs >= 50 ? `${t.write.waitedMs} ms` : 'no']);
+    rows.push(['Rolled back at', secs(t.write.rolledBackAt)]);
   } else if (t.write) {
-    rows.push(['Committed on', t.write.committed.map((n) => `Node ${esc(n)}`).join(' + ')]);
+    rows.push(['Committed on', nodes(t.write.committed)]);
+    if (t.write.simulatedFailure === 'after-source-commit') rows.push(['Then', 'its app "crashed" before the second commit']);
     if (t.write.pending.length) rows.push(['Still owed to', t.write.pending.map((p) => `Node ${esc(p.node)} (${esc(p.why)})`).join(', ')]);
     rows.push(['Result', t.op === 'DELETE' ? 'deleted' : `amount ${money(t.write.amountAfter)}`]);
     rows.push(['Waited for lock', t.write.waitedMs >= 50 ? `${t.write.waitedMs} ms` : 'no']);
@@ -212,9 +232,10 @@ function transactionCard(t) {
 function verificationHtml(r) {
   const badge = r.passed ? '<span class="pass-badge">PASS</span>' : '<span class="fail-badge">FAIL</span>';
   const icon = { ok: '✓', warn: '!', info: '•' };
+  const failure = { 'before-commit': ' · writer fails before commit', 'after-source-commit': ' · writer\'s app crashes' }[r.failAt] ?? '';
   return `
     <div><span class="label">Result</span><span class="value">${badge}</span></div>
-    <div><span class="label">Case</span><span class="value">${esc(r.case)} · ${esc(r.isolationLevel)} · payment ${esc(r.payment.paymentId)} (store ${esc(r.payment.storeId)})</span></div>
+    <div><span class="label">Case</span><span class="value">${esc(r.case)}${esc(failure)} · ${esc(r.isolationLevel)} · payment ${esc(r.payment.paymentId)} (store ${esc(r.payment.storeId)})</span></div>
     <div><span class="label">Expected</span><span class="value">${esc(r.expected)}</span></div>
     <ul class="notes">${r.notes.map((n) => `<li class="note-${n.kind}"><span aria-hidden="true">${icon[n.kind]}</span> ${esc(n.text)}</li>`).join('')}</ul>`;
 }
@@ -224,16 +245,28 @@ function copiesHtml(r) {
   const match = a.match === true
     ? '<span class="pass-badge">Copies match</span>'
     : a.match === false ? '<span class="fail-badge">Copies differ</span>' : '<span class="fail-badge">Not compared</span>';
+  const copyLine = (c) => (!c.reachable ? 'unreachable' : c.row ? `amount ${money(c.row.amount)}` : 'no row');
   const shown = a.copies.filter((c) => (a.expectedNodes ?? []).includes(c.node) || c.row);
-  const lines = shown.map((c) => `<div><span class="label">Node ${c.node}</span><span class="value">${!c.reachable ? 'unreachable' : c.row ? `amount ${money(c.row.amount)}` : 'no row'}</span></div>`);
-  const pending = a.pending.length
-    ? a.pending.map((p) => `Node ${p.forNode} (${p.op}${p.lastError ? `, ${p.lastError}` : ''})`).join(', ')
-    : 'none';
+  const lines = shown.map((c) => `<div><span class="label">Node ${c.node}</span><span class="value">${copyLine(c)}</span></div>`);
+  const owes = (pending) => (pending.length
+    ? pending.map((p) => `Node ${p.forNode} (${p.op}${p.lastError ? `, ${p.lastError}` : ', no error recorded'})`).join(', ')
+    : 'none');
+  // After a simulated crash: how the copies looked right after it, and how long the replay took.
+  let crash = '';
+  if (r.crash) {
+    const at = r.crash.atCrash;
+    const then = at.copies.filter((c) => (at.expectedNodes ?? []).includes(c.node)).map((c) => `Node ${c.node} ${copyLine(c)}`).join(' · ');
+    const replay = r.crash.matchedAfterMs == null ? '<span class="fail-badge">not replayed yet</span>' : `${secs(r.crash.matchedAfterMs)} after the source commit`;
+    crash = `
+      <div><span class="label">Right after the crash</span><span class="value">${esc(then)}; log owed ${esc(owes(at.pending))}</span></div>
+      <div><span class="label">Copies matched again</span><span class="value">${replay}</span></div>`;
+  }
   return `
     <div><span class="label">Before</span><span class="value">amount ${money(r.payment.before.amount)}</span></div>
+    ${crash}
     ${lines.join('')}
     <div><span class="label">Check</span><span class="value">${match}</span></div>
-    <div><span class="label">Log still owes</span><span class="value">${esc(pending)}</span></div>`;
+    <div><span class="label">Log still owes</span><span class="value">${esc(owes(a.pending))}</span></div>`;
 }
 
 // Every step of every transaction, in time order.
@@ -287,7 +320,7 @@ async function init() {
   } catch {
     els.appNode.textContent = 'App not reachable';
   }
-  for (const el of [els.caseSelect, els.operation, els.writer, els.hold, ...els.nodeBoxes]) {
+  for (const el of [els.caseSelect, els.operation, els.writer, els.failure, els.hold, ...els.nodeBoxes]) {
     el.addEventListener('change', onConfigChange);
   }
   els.hold.addEventListener('input', onConfigChange);

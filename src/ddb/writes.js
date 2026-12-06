@@ -24,6 +24,15 @@ import { applyRow, insertLogEntry, markApplied, markMissed, pendingFor, rowMatch
 // how concurrent writers queue up, case C3), so only a node silent for longer counts as failed.
 const STATEMENT_TIMEOUT_MS = (config.lockWaitTimeoutS + 5) * 1000;
 
+// Simulated failures for the transaction-failure tests (docs/decisions.md D20). Only the
+// concurrency simulation can ask for one; normal writes never do.
+//   before-commit        every copy is written and the log entry is inserted, then the write fails:
+//                        everything, log entry included, is rolled back on every copy (T1)
+//   after-source-commit  the source commits, then the app "crashes": the other copy's connection is
+//                        closed without COMMIT (MySQL rolls that copy back) and the log entry is
+//                        never ticked off, exactly what a crashed app leaves behind (T2, T3)
+export const FAIL_POINTS = ['before-commit', 'after-source-commit'];
+
 // ---------- public API (used by routes/payments.js) ----------
 
 /** fields: { customer_id, store_id, amount, payment_date }, already validated. */
@@ -36,10 +45,11 @@ export function insertPayment(fields, opts) {
  * It can also be a function of the row as locked on the primary copy, e.g. (row) => ({ amount: row.amount + 1 }):
  * the concurrency simulation uses this to show that concurrent writers don't lose each other's updates.
  *
- * opts (all writes): { isolationLevel, localNodeId, holdBeforeCommitMs }
+ * opts (all writes): { isolationLevel, localNodeId, holdBeforeCommitMs, failAt }
  *   localNodeId         the node the request comes from (decides the source); default: this app's node
  *   holdBeforeCommitMs  demo only: keep the transaction open this long (DO SLEEP) after writing the
  *                       copies and before logging and committing, so others can be seen waiting for it
+ *   failAt              tests only: one of FAIL_POINTS, to simulate a failure at that point
  */
 export async function updatePayment(paymentId, changes, opts) {
   const storeId = await storeOf(paymentId);
@@ -63,9 +73,10 @@ async function storeOf(paymentId) {
 
 async function globalWrite(
   { op, paymentId = null, storeId, fields, changes },
-  { isolationLevel = config.isolationLevel, localNodeId = config.nodeId, holdBeforeCommitMs = 0 } = {},
+  { isolationLevel = config.isolationLevel, localNodeId = config.nodeId, holdBeforeCommitMs = 0, failAt = null } = {},
 ) {
   if (!ISOLATION_LEVELS.includes(isolationLevel)) throw httpError(400, `Unknown isolation level: ${isolationLevel}`);
+  if (failAt && !FAIL_POINTS.includes(failAt)) throw httpError(400, `failAt must be one of: ${FAIL_POINTS.join(', ')}`);
   await waitForFirstCheck(); // right after startup, every node is "not checked yet"
   const tx = new GlobalTransaction({ op, paymentId, storeId, isolationLevel, localNodeId });
 
@@ -147,9 +158,22 @@ async function globalWrite(
     // 5. Log the change for the other copy, in the source's own transaction (transactional outbox).
     const { src, logIds } = await writeLogEntries(tx, row);
 
+    // T1: fail after everything is written but before anything is committed. The catch below rolls
+    // back every copy, and the log entry with it, so no node keeps any trace of this write.
+    if (failAt === 'before-commit') {
+      tx.note(src, 'simulated failure before COMMIT → roll back every copy');
+      throw simulatedFailure(failAt, `Simulated failure before commit: the write to payment ${tx.paymentId} was rolled back on ${names(tx.avail)}, log entry included. Nothing was saved.`, {
+        attempted: row,
+        rolledBack: [...tx.avail],
+      });
+    }
+
     // 6. Commit the source first: from here on, the write is durable and so is its log entry.
     await commitSource(tx, src);
     const committed = [src];
+
+    // T2 / T3: the app "crashes" right after the source commit.
+    if (failAt === 'after-source-commit') return simulateCrash(tx, { row, src, committed });
 
     // 7. Then commit every other copy, and tick its log entry off.
     for (const n of tx.avail.filter((x) => x !== src)) {
@@ -175,9 +199,28 @@ async function globalWrite(
   } catch (err) {
     await tx.rollbackAll();
     const mapped = mapError(err, tx);
+    // The steps up to the failure (including each ROLLBACK), so the concurrency page and the tests
+    // can show where a failed write stopped.
+    mapped.details = { ...mapped.details, txnId: tx.id, startedAt: tx.startedAt, timeline: tx.timeline };
     console.warn(`[write] ${tx.id.slice(0, 8)} ${op} ${tx.paymentId ?? ''} failed: ${mapped.message}`);
     throw mapped;
   }
+}
+
+// T2 / T3: what a crashed app leaves behind after committing the source. The other copy's connection
+// is closed without COMMIT, so MySQL rolls that copy back, and its log entry stays PENDING with no
+// last_error: no one recorded the miss. Nothing else is done (no markDown, no markMissed), because a
+// crashed app couldn't. Other apps treat the entry as an in-flight write for PENDING_GRACE_MS, then
+// as missed, and the source's recovery worker replays it.
+function simulateCrash(tx, { row, src, committed }) {
+  for (const n of tx.avail.filter((x) => x !== src)) {
+    tx.note(n, 'simulated app crash: connection closed without COMMIT, so MySQL rolls this copy back');
+    tx.release(n, { broken: true });
+    tx.missing.set(n, 'app crashed before committing it');
+  }
+  const result = { ...tx.result({ row, src, committed }), simulatedFailure: 'after-source-commit' };
+  console.log(`[write] ${tx.summary(result)} (simulated app crash after the source commit)`);
+  return result;
 }
 
 // D9 + D16: before writing copy n directly, look in the OTHER copy's log for older PENDING writes
@@ -361,8 +404,9 @@ class GlobalTransaction {
     if (!broken) {
       try {
         await conn.query('ROLLBACK');
+        this.note(n, 'ROLLBACK');
       } catch {
-        broken = true;
+        broken = true; // the connection is gone: MySQL rolls the transaction back by itself
       }
     }
     this.release(n, { broken });
@@ -434,4 +478,10 @@ function httpError(status, message, details) {
   return err;
 }
 
+// 500: from the client's point of view the write failed, as it would after a real error.
+function simulatedFailure(failAt, message, details) {
+  return httpError(500, message, { simulatedFailure: failAt, ...details });
+}
+
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+const names = (ids) => ids.map((n) => NODES[n].name).join(' + ');

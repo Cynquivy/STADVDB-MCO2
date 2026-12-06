@@ -1,4 +1,4 @@
-"""Shared helpers for the test scripts (concurrency_cases.py and recovery_cases.py).
+"""Shared helpers for the test scripts (concurrency_cases.py, recovery_cases.py and failure_cases.py).
 
 The scripts only use Python's standard library (Python 3.9 or newer), so nothing needs to be
 installed. They talk to the three web apps over HTTP, the same way the pages do. They never
